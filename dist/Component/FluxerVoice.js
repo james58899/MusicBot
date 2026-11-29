@@ -15,7 +15,6 @@ const prism_media_1 = require("prism-media");
 const werift_1 = require("werift");
 const protocol_1 = require("@livekit/protocol");
 const JOIN_TIMEOUT = 20000;
-const SUBSCRIBE_TIMEOUT = 5000;
 const SILENCE_FRAME = Buffer.from([0xf8, 0xff, 0xfe]);
 const RECONNECT_ATTEMPTS = 6;
 const ERR_JOIN_TIMEOUT = Error("Voice join timeout");
@@ -406,8 +405,6 @@ class LiveKitSession extends events_1.EventEmitter {
         else {
             await this.negotiate();
         }
-        const sid = this.trackSid;
-        const subscribed = sid ? this.wait("trackSubscribed", v => v.trackSid === sid).catch(() => undefined) : undefined;
         await new Promise((resolve, reject) => {
             const timer = setTimeout(() => reject(ERR_NOT_CONNECTED), JOIN_TIMEOUT);
             const { unSubscribe } = this.pub.connectionStateChange.subscribe(state => {
@@ -419,7 +416,6 @@ class LiveKitSession extends events_1.EventEmitter {
             });
             this.once("lost", () => reject(ERR_DISCONNECTED));
         });
-        await Promise.race([subscribed, (0, promises_1.setTimeout)(SUBSCRIBE_TIMEOUT)]);
     }
     write(packet) {
         this.track?.writeRtp(packet);

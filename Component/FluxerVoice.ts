@@ -13,7 +13,6 @@ import {
 } from "@livekit/protocol";
 
 const JOIN_TIMEOUT = 20000;
-const SUBSCRIBE_TIMEOUT = 5000;
 const SILENCE_FRAME = Buffer.from([0xf8, 0xff, 0xfe]); // 20 ms CELT silence
 const RECONNECT_ATTEMPTS = 6; // backoff 1s..30s, ~1 minute total
 const ERR_JOIN_TIMEOUT = Error("Voice join timeout");
@@ -468,10 +467,8 @@ class LiveKitSession extends EventEmitter {
         } else {
             await this.negotiate(); // still needed for the data channel
         }
-        // The SFU drops packets until a listener's downtrack is bound, then sends trackSubscribed (once per track)
-        const sid = this.trackSid;
-        const subscribed = sid ? this.wait("trackSubscribed", v => v.trackSid === sid).catch(() => undefined) : undefined;
 
+        // Play as soon as connected: the SFU drops audio until a listener's downtrack is bound, which is accepted
         await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => reject(ERR_NOT_CONNECTED), JOIN_TIMEOUT);
             const { unSubscribe } = this.pub!.connectionStateChange.subscribe(state => {
@@ -482,8 +479,6 @@ class LiveKitSession extends EventEmitter {
             });
             this.once("lost", () => reject(ERR_DISCONNECTED));
         });
-        // Hold playback until someone can hear it; no listener (or an old server) just delays the start
-        await Promise.race([subscribed, sleep(SUBSCRIBE_TIMEOUT)]);
     }
 
     public write(packet: RtpPacket) {
