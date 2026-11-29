@@ -8,7 +8,7 @@ import { Client, Events, GatewayOpcodes } from "@fluxerjs/core";
 import { opus } from "prism-media";
 import { MediaStream, MediaStreamTrack, RTCPeerConnection, RTCRtpCodecParameters, RtpHeader, RtpPacket } from "werift";
 import {
-    AddTrackRequest, DataPacket, DataPacket_Kind, DisconnectReason, LeaveRequest, LeaveRequest_Action, MuteTrackRequest, Ping, SessionDescription, SignalRequest, SignalResponse,
+    AddTrackRequest, DataPacket, DataPacket_Kind, DisconnectReason, LeaveRequest, LeaveRequest_Action, MuteTrackRequest, ParticipantPermission, Ping, SessionDescription, SignalRequest, SignalResponse,
     SignalTarget, TrackSource, TrackType, TrickleRequest, UserPacket
 } from "@livekit/protocol";
 
@@ -70,8 +70,9 @@ export class FluxerVoice {
 
             const pending = this.pending.get(guildId);
             const current = this.connections.get(guildId);
-            if (!pending) {
-                // Fresh grant for an existing connection: token refresh, or the voice server moved
+            // join() drops the old connection first, so one here while pending is this join's, still connecting
+            if (!pending || current) {
+                // Fresh grant for an existing connection: token refresh, move, or the voice server moved
                 if (!current) return;
                 if (data.endpoint && data.token) current.updateServer(data.endpoint, data.token, data.channel_id ?? current.channelId);
                 else current.disconnect("voice server unavailable");
@@ -198,7 +199,10 @@ export class VoiceConnection extends EventEmitter {
 
     public async connect(token: string) {
         this.token = token;
+        const target = `${this.endpoint} ${this.channelId}`;
         this.session = await this.openSession();
+        // Moved while joining: leave the stale room and rejoin right away
+        if (target !== `${this.endpoint} ${this.channelId}`) this.onSessionLost(this.session, false, true);
     }
 
     /**
@@ -339,12 +343,19 @@ export class VoiceConnection extends EventEmitter {
         if (this.reconnecting) return;
         this.reconnecting = true;
         for (let attempt = 0; attempt < RECONNECT_ATTEMPTS && !this.closed && !this.session; attempt++) {
-            if (!immediate || attempt > 0) await sleep(Math.min(1000 * 2 ** attempt, 30000));
+            if (!immediate) await sleep(Math.min(1000 * 2 ** attempt, 30000));
+            immediate = false;
             if (this.closed) break;
+            const target = `${this.endpoint} ${this.channelId}`;
             try {
                 const session = await this.openSession();
                 if (this.closed) {
                     session.close(true);
+                } else if (target !== `${this.endpoint} ${this.channelId}`) {
+                    // Moved again while joining: leave the stale room and join the new one right away
+                    session.close(true);
+                    attempt--;
+                    immediate = true;
                 } else {
                     this.session = session;
                     console.log(`[FluxerVoice] Reconnected guild ${this.guildId} channel ${this.channelId} (attempt ${attempt + 1})`);
@@ -397,8 +408,11 @@ class LiveKitSession extends EventEmitter {
     private pub?: RTCPeerConnection;
     private sub?: RTCPeerConnection;
     private data?: ReturnType<RTCPeerConnection["createDataChannel"]>;
-    private track = new MediaStreamTrack({ kind: "audio" });
-    private trackSid?: string;
+    private track?: MediaStreamTrack;
+    private sender?: ReturnType<RTCPeerConnection["addTrack"]>;
+    private trackSid?: string; // unset while the server has the track unpublished
+    private publishing = false;
+    private offerId = 0;
     private identity?: string;
     private pingTimer?: NodeJS.Timeout;
     private lastPong = Date.now();
@@ -446,23 +460,18 @@ class LiveKitSession extends EventEmitter {
             this.send({ case: "pingReq", value: new Ping({ timestamp: BigInt(Date.now()) }) });
         }, (join.pingInterval || 5) * 1000);
 
-        // Publish the track once; tracks are played into it, so listeners stay subscribed between songs
-        this.pub.addTrack(this.track, new MediaStream([this.track]));
         this.data = this.pub.createDataChannel("_reliable");
         this.data.onopen = () => this.advertiseCodecs();
-        const cid = this.track.id;
-        const published = this.wait("trackPublished", v => v.cid === cid);
-        this.send({
-            case: "addTrack",
-            value: new AddTrackRequest({ cid, name: "music", type: TrackType.AUDIO, source: TrackSource.MICROPHONE, stereo: true, disableDtx: true, disableRed: true })
-        });
-        const { track } = await published;
-        this.trackSid = track?.sid;
+        // Joined while server muted: publish later, once the microphone is allowed again
+        if (canPublishMic(join.participant?.permission)) {
+            await this.publish();
+        } else {
+            await this.negotiate(); // still needed for the data channel
+        }
         // The SFU drops packets until a listener's downtrack is bound, then sends trackSubscribed (once per track)
-        const subscribed = this.wait("trackSubscribed", v => v.trackSid === track?.sid).catch(() => undefined);
+        const sid = this.trackSid;
+        const subscribed = sid ? this.wait("trackSubscribed", v => v.trackSid === sid).catch(() => undefined) : undefined;
 
-        await this.pub.setLocalDescription(await this.pub.createOffer());
-        this.send({ case: "offer", value: new SessionDescription({ type: "offer", sdp: this.pub.localDescription!.sdp, id: 1 }) });
         await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => reject(ERR_NOT_CONNECTED), JOIN_TIMEOUT);
             const { unSubscribe } = this.pub!.connectionStateChange.subscribe(state => {
@@ -478,7 +487,33 @@ class LiveKitSession extends EventEmitter {
     }
 
     public write(packet: RtpPacket) {
-        this.track.writeRtp(packet);
+        this.track?.writeRtp(packet);
+    }
+
+    /**
+     * Publish a new track (once per publication; songs are played into it, so listeners stay subscribed between songs).
+     * A track the server unpublished is never bound again, so republishing needs a new one on a new m-line.
+     */
+    private async publish() {
+        this.publishing = true;
+        try {
+            const track = this.track = new MediaStreamTrack({ kind: "audio" });
+            this.sender = this.pub!.addTrack(track, new MediaStream([track]));
+            const published = this.wait("trackPublished", v => v.cid === track.id);
+            this.send({
+                case: "addTrack",
+                value: new AddTrackRequest({ cid: track.id, name: "music", type: TrackType.AUDIO, source: TrackSource.MICROPHONE, stereo: true, disableDtx: true, disableRed: true })
+            });
+            this.trackSid = (await published).track?.sid;
+            await this.negotiate();
+        } finally {
+            this.publishing = false;
+        }
+    }
+
+    private async negotiate() {
+        await this.pub!.setLocalDescription(await this.pub!.createOffer());
+        this.send({ case: "offer", value: new SessionDescription({ type: "offer", sdp: this.pub!.localDescription!.sdp, id: ++this.offerId }) });
     }
 
     /** Tear down; sendLeave tells the server we left on purpose (otherwise it may keep us for a resume). */
@@ -520,11 +555,12 @@ class LiveKitSession extends EventEmitter {
 
     private wait<K extends SignalCase>(kind: K, filter: (value: SignalValue<K>) => boolean = () => true) {
         return new Promise<SignalValue<K>>((resolve, reject) => {
-            const timer = setTimeout(() => reject(Error(`LiveKit: timeout waiting for ${kind}`)), JOIN_TIMEOUT);
-            this.once("lost", () => reject(ERR_DISCONNECTED));
+            const onLost = () => reject(ERR_DISCONNECTED);
+            const timer = setTimeout(() => { this.off("lost", onLost); reject(Error(`LiveKit: timeout waiting for ${kind}`)); }, JOIN_TIMEOUT);
+            this.once("lost", onLost);
             this.waiters.set(kind, {
                 filter: value => filter(value as SignalValue<K>),
-                resolve: value => { clearTimeout(timer); (resolve as (v: unknown) => void)(value); }
+                resolve: value => { clearTimeout(timer); this.off("lost", onLost); (resolve as (v: unknown) => void)(value); }
             });
         });
     }
@@ -554,15 +590,30 @@ class LiveKitSession extends EventEmitter {
             }
             case "update": {
                 this.advertiseCodecs();
-                // Fluxer server mute = admin track mute + "server_mute" attribute. Remote unmute is disabled on the
-                // server, so unmuting only drops the attribute and the client must unmute its own track
                 const self = message.value.participants.find(p => p.identity === this.identity);
-                if (self && !self.attributes.server_mute && self.tracks.some(t => t.sid === this.trackSid && t.muted)) {
+                if (!self) break;
+                // Fluxer server mute revokes the microphone source, so the server unpublishes the track; lifting it
+                // only grants the source back and the client must publish again
+                if (!this.trackSid && !this.publishing && canPublishMic(self.permission)) {
+                    console.log("[FluxerVoice] Server mute lifted, republishing track");
+                    this.publish().catch((err: Error) => this.markLost(false, `republish failed: ${err.message}`));
+                }
+                // A track published while server muted is admin-muted instead; remote unmute is disabled on the
+                // server, so lifting the mute only drops the attribute and the client must unmute its own track
+                if (!self.attributes.server_mute && self.tracks.some(t => t.sid === this.trackSid && t.muted)) {
                     console.log("[FluxerVoice] Server mute lifted, unmuting track");
                     this.send({ case: "mute", value: new MuteTrackRequest({ sid: this.trackSid, muted: false }) });
                 }
                 break;
             }
+            case "trackUnpublished":
+                if (message.value.trackSid === this.trackSid) {
+                    console.log("[FluxerVoice] Track unpublished by server (server mute)");
+                    this.trackSid = undefined;
+                    this.track = undefined;
+                    if (this.sender) this.pub?.removeTrack(this.sender);
+                }
+                break;
             case "pongResp":
                 this.lastPong = Date.now();
                 break;
@@ -577,6 +628,11 @@ class LiveKitSession extends EventEmitter {
                 break;
         }
     }
+}
+
+/** LiveKit grant check: an empty source list allows every source. */
+function canPublishMic(permission?: ParticipantPermission) {
+    return !!permission?.canPublish && (!permission.canPublishSources.length || permission.canPublishSources.includes(TrackSource.MICROPHONE));
 }
 
 /** Samples (48 kHz) in one Opus packet, from its TOC byte (RFC 6716 section 3.1). */

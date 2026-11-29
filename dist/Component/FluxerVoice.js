@@ -60,7 +60,7 @@ class FluxerVoice {
                 this.connectionIds.set(guildId, data.connection_id);
             const pending = this.pending.get(guildId);
             const current = this.connections.get(guildId);
-            if (!pending) {
+            if (!pending || current) {
                 if (!current)
                     return;
                 if (data.endpoint && data.token)
@@ -161,7 +161,10 @@ class VoiceConnection extends events_1.EventEmitter {
     }
     async connect(token) {
         this.token = token;
+        const target = `${this.endpoint} ${this.channelId}`;
         this.session = await this.openSession();
+        if (target !== `${this.endpoint} ${this.channelId}`)
+            this.onSessionLost(this.session, false, true);
     }
     updateServer(endpoint, token, channelId = this.channelId) {
         const moved = endpoint !== this.endpoint || channelId !== this.channelId;
@@ -296,14 +299,21 @@ class VoiceConnection extends events_1.EventEmitter {
             return;
         this.reconnecting = true;
         for (let attempt = 0; attempt < RECONNECT_ATTEMPTS && !this.closed && !this.session; attempt++) {
-            if (!immediate || attempt > 0)
+            if (!immediate)
                 await (0, promises_1.setTimeout)(Math.min(1000 * 2 ** attempt, 30000));
+            immediate = false;
             if (this.closed)
                 break;
+            const target = `${this.endpoint} ${this.channelId}`;
             try {
                 const session = await this.openSession();
                 if (this.closed) {
                     session.close(true);
+                }
+                else if (target !== `${this.endpoint} ${this.channelId}`) {
+                    session.close(true);
+                    attempt--;
+                    immediate = true;
                 }
                 else {
                     this.session = session;
@@ -351,7 +361,8 @@ class LiveKitSession extends events_1.EventEmitter {
         this.endpoint = endpoint;
         this.token = token;
         this.lost = false;
-        this.track = new werift_1.MediaStreamTrack({ kind: "audio" });
+        this.publishing = false;
+        this.offerId = 0;
         this.lastPong = Date.now();
         this.waiters = new Map();
     }
@@ -387,20 +398,16 @@ class LiveKitSession extends events_1.EventEmitter {
             }
             this.send({ case: "pingReq", value: new protocol_1.Ping({ timestamp: BigInt(Date.now()) }) });
         }, (join.pingInterval || 5) * 1000);
-        this.pub.addTrack(this.track, new werift_1.MediaStream([this.track]));
         this.data = this.pub.createDataChannel("_reliable");
         this.data.onopen = () => this.advertiseCodecs();
-        const cid = this.track.id;
-        const published = this.wait("trackPublished", v => v.cid === cid);
-        this.send({
-            case: "addTrack",
-            value: new protocol_1.AddTrackRequest({ cid, name: "music", type: protocol_1.TrackType.AUDIO, source: protocol_1.TrackSource.MICROPHONE, stereo: true, disableDtx: true, disableRed: true })
-        });
-        const { track } = await published;
-        this.trackSid = track?.sid;
-        const subscribed = this.wait("trackSubscribed", v => v.trackSid === track?.sid).catch(() => undefined);
-        await this.pub.setLocalDescription(await this.pub.createOffer());
-        this.send({ case: "offer", value: new protocol_1.SessionDescription({ type: "offer", sdp: this.pub.localDescription.sdp, id: 1 }) });
+        if (canPublishMic(join.participant?.permission)) {
+            await this.publish();
+        }
+        else {
+            await this.negotiate();
+        }
+        const sid = this.trackSid;
+        const subscribed = sid ? this.wait("trackSubscribed", v => v.trackSid === sid).catch(() => undefined) : undefined;
         await new Promise((resolve, reject) => {
             const timer = setTimeout(() => reject(ERR_NOT_CONNECTED), JOIN_TIMEOUT);
             const { unSubscribe } = this.pub.connectionStateChange.subscribe(state => {
@@ -415,7 +422,28 @@ class LiveKitSession extends events_1.EventEmitter {
         await Promise.race([subscribed, (0, promises_1.setTimeout)(SUBSCRIBE_TIMEOUT)]);
     }
     write(packet) {
-        this.track.writeRtp(packet);
+        this.track?.writeRtp(packet);
+    }
+    async publish() {
+        this.publishing = true;
+        try {
+            const track = this.track = new werift_1.MediaStreamTrack({ kind: "audio" });
+            this.sender = this.pub.addTrack(track, new werift_1.MediaStream([track]));
+            const published = this.wait("trackPublished", v => v.cid === track.id);
+            this.send({
+                case: "addTrack",
+                value: new protocol_1.AddTrackRequest({ cid: track.id, name: "music", type: protocol_1.TrackType.AUDIO, source: protocol_1.TrackSource.MICROPHONE, stereo: true, disableDtx: true, disableRed: true })
+            });
+            this.trackSid = (await published).track?.sid;
+            await this.negotiate();
+        }
+        finally {
+            this.publishing = false;
+        }
+    }
+    async negotiate() {
+        await this.pub.setLocalDescription(await this.pub.createOffer());
+        this.send({ case: "offer", value: new protocol_1.SessionDescription({ type: "offer", sdp: this.pub.localDescription.sdp, id: ++this.offerId }) });
     }
     close(sendLeave) {
         this.lost = true;
@@ -455,11 +483,12 @@ class LiveKitSession extends events_1.EventEmitter {
     }
     wait(kind, filter = () => true) {
         return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(Error(`LiveKit: timeout waiting for ${kind}`)), JOIN_TIMEOUT);
-            this.once("lost", () => reject(ERR_DISCONNECTED));
+            const onLost = () => reject(ERR_DISCONNECTED);
+            const timer = setTimeout(() => { this.off("lost", onLost); reject(Error(`LiveKit: timeout waiting for ${kind}`)); }, JOIN_TIMEOUT);
+            this.once("lost", onLost);
             this.waiters.set(kind, {
                 filter: value => filter(value),
-                resolve: value => { clearTimeout(timer); resolve(value); }
+                resolve: value => { clearTimeout(timer); this.off("lost", onLost); resolve(value); }
             });
         });
     }
@@ -489,12 +518,27 @@ class LiveKitSession extends events_1.EventEmitter {
             case "update": {
                 this.advertiseCodecs();
                 const self = message.value.participants.find(p => p.identity === this.identity);
-                if (self && !self.attributes.server_mute && self.tracks.some(t => t.sid === this.trackSid && t.muted)) {
+                if (!self)
+                    break;
+                if (!this.trackSid && !this.publishing && canPublishMic(self.permission)) {
+                    console.log("[FluxerVoice] Server mute lifted, republishing track");
+                    this.publish().catch((err) => this.markLost(false, `republish failed: ${err.message}`));
+                }
+                if (!self.attributes.server_mute && self.tracks.some(t => t.sid === this.trackSid && t.muted)) {
                     console.log("[FluxerVoice] Server mute lifted, unmuting track");
                     this.send({ case: "mute", value: new protocol_1.MuteTrackRequest({ sid: this.trackSid, muted: false }) });
                 }
                 break;
             }
+            case "trackUnpublished":
+                if (message.value.trackSid === this.trackSid) {
+                    console.log("[FluxerVoice] Track unpublished by server (server mute)");
+                    this.trackSid = undefined;
+                    this.track = undefined;
+                    if (this.sender)
+                        this.pub?.removeTrack(this.sender);
+                }
+                break;
             case "pongResp":
                 this.lastPong = Date.now();
                 break;
@@ -507,6 +551,9 @@ class LiveKitSession extends events_1.EventEmitter {
                 break;
         }
     }
+}
+function canPublishMic(permission) {
+    return !!permission?.canPublish && (!permission.canPublishSources.length || permission.canPublishSources.includes(protocol_1.TrackSource.MICROPHONE));
 }
 function opusSamples(packet) {
     const config = packet[0] >> 3;
